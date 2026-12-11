@@ -87,8 +87,60 @@ def contextual_score(v):
     """M5: reuse M4 category but weight it by asset criticality, from 1 to 12."""
     return category(v) * v["asset"]
 
-print("M1 :", rank(VULNS, lambda v: v["cvss"]))
-print("M2 :", rank(VULNS, lambda v: v["epss"]))
-print("M3 :", rank(VULNS, lambda v: v["kev"]))
-print("M4 :", rank(VULNS, lambda v: (category(v), v["cvss"], v["epss"])))
-print("M5 :", rank(VULNS, lambda v: (contextual_score(v), v["cvss"], v["epss"])))
+
+RANKINGS = {
+    "M1": rank(VULNS, lambda v: v["cvss"]),
+    "M2": rank(VULNS, lambda v: v["epss"]),
+    "M3": rank(VULNS, lambda v: v["kev"]),
+    "M4": rank(VULNS, lambda v: (category(v), v["cvss"], v["epss"])),
+    "M5": rank(VULNS, lambda v: (contextual_score(v), v["cvss"], v["epss"]))
+}
+
+for method, ranking in RANKINGS.items():
+    print(method, ":", ranking)
+
+CHAINS_FILE = Path(__file__).parent / "examples" / "chains.csv"
+BUDGETS = (1, 2, 3)
+
+
+def read_paths(path):
+    """Read attack paths from a CSV file.
+    One path per row, CVEs in exploitation order.
+
+    The chain name is skipped and empty cells are ignored so paths can have any length.
+    """
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.reader(f))
+    # rows[0] is the header
+    return [tuple(cell.strip() for cell in row[1:] if cell.strip()) for row in rows[1:]]
+
+
+def interruption_rate(ranking, paths, budget):
+    """Percentage of attack paths interrupted when the first budget CVEs are fixed.
+
+    A path is interrupted when one of its CVEs is fixed.
+    The attacker need every step of the chain.
+    """
+    fixed = set(ranking[:budget])
+    # keep the paths that contain at least one fixed CVE
+    interrupted = [path for path in paths if any(cve in fixed for cve in path)]
+    return 100 * len(interrupted) / len(paths)
+
+
+def minimum_fixes(ranking, paths):
+    """Smallest number of fixes following the ranking that interrupt every path."""
+    # try 1 fix, then 2, then 3, (...) and stop when there is a first budget that reaches 100%
+    for n in range(1, len(ranking) + 1):
+        if interruption_rate(ranking, paths, n) == 100:
+            return n
+    # no budget reaches 100%: some path contains no ranked CVE, so it can never be interrupted
+    return None
+
+PATHS = read_paths(CHAINS_FILE)
+
+for method, ranking in RANKINGS.items():
+    rates = ", ".join(f"B{b}={interruption_rate(ranking, PATHS, b):.1f}%" for b in BUDGETS)
+    print(f"{method}: {rates}, minimum fixes: {minimum_fixes(ranking, PATHS)}")
+
+
+# TODO : M6,M7,M8 / Export CSV / Compare results / command lines / get data if missing from csv / adapt to tenable / make very basic web ui / export docstrings and make readme
