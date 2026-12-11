@@ -10,15 +10,47 @@ Methods:
     M7: by combining M5 + ChainSight
     M8: by combining M6 + ChainSight
 """
-# data stub for development
-# this list will be replaced by a CSV file in a later step.
-# asset = criticality of the affected system : 3 = high, 2 = medium, 1 = low.
-VULNS = [
-    {"cve": "CVE-2021-41773", "cvss": 9.8,  "epss": 0.99992, "kev": True,  "asset": 3},
-    {"cve": "CVE-2021-42013", "cvss": 9.8,  "epss": 0.99964, "kev": True,  "asset": 3},
-    {"cve": "CVE-2021-44228", "cvss": 10.0, "epss": 0.99999, "kev": True,  "asset": 3},
-    {"cve": "CVE-2022-2588",  "cvss": 7.8,  "epss": 0.05871, "kev": False, "asset": 3},
-]
+import csv
+from pathlib import Path
+
+# example file to implement the csv import and parsing.
+EXAMPLE = Path(__file__).parent / "examples" / "mock.csv"
+
+# asset criticality labels used in the CSV, converted to M5 weights
+CRITICALITY = {"high": 3, "medium": 2, "low": 1}
+
+
+def to_float(text):
+    """Convert a CSV number to float."""
+    return float(text.strip().replace(",", "."))
+
+
+def criticality(text):
+    """Convert criticality label to an M5 weight (see CRITICALITY)."""
+    label = text.strip().lower()
+    if label not in CRITICALITY:
+        raise ValueError(f"Unknown criticality {text!r}; expected one of: {', '.join(CRITICALITY)}")
+    return CRITICALITY[label]
+
+
+def read_vulns(path):
+    """Read vulnerabilities from a CSV file."""
+    vulns = []
+    # utf-8-sig: ignores the invisible marker Excel adds at the start of CSV files
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        # I used DictReader to make each row a dict keyed by the header.
+        for row in csv.DictReader(f, delimiter=","):
+            vulns.append({
+                "cve": row["cve"].strip(),
+                "cvss": to_float(row["cvss"]),
+                "epss": to_float(row["epss"]),
+                "kev": row["kev"].strip().lower() == "yes",
+                "asset": criticality(row["criticality"]),
+            })
+    return vulns
+
+
+VULNS = read_vulns(EXAMPLE)
 
 
 def rank(vulns, key):

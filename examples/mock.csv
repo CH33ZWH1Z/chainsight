@@ -1,0 +1,5 @@
+host,cve,cvss,vector,epss,kev,criticality
+Linux Server,CVE-2021-41773,9.8,CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H,0.99992,Yes,High
+Linux Server,CVE-2021-42013,9.8,CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H,0.99964,Yes,High
+Linux Server,CVE-2021-44228,10.0,CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H,0.99999,Yes,High
+Linux Server,CVE-2022-2588,7.8,CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H,0.05871,No,High
