@@ -16,6 +16,7 @@ from math import prod
 from datetime import datetime
 import argparse
 import json
+import re
 
 # settings saved by the config command
 CONFIG_FILE = Path(__file__).parent / "config.json"
@@ -27,6 +28,11 @@ BUDGETS = (1, 2, 3)
 
 # asset criticality labels used in the CSV, converted to M5 weights
 CRITICALITY = {"high": 3, "medium": 2, "low": 1}
+# used when a host criticality is unknown (not in the scan, not in assets.csv)
+DEFAULT_CRITICALITY = "medium"
+
+#regex for cve pattern
+CVE_PATTERN = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 
 # M4 is based on the VMC (Vulnerability Management Chaining) decision tree from:
 #   N. Shimizu and M. Hashimoto, "Vulnerability Management Chaining: An Integrated
@@ -54,22 +60,54 @@ def criticality(text):
     return CRITICALITY[label]
 
 
-def read_vulns(path):
-    """Read vulnerabilities from a CSV file."""
-    vulns = []
+def optional_float(text):
+    """Number from a CSV cell, or None if the cell is empty or missing."""
+    return to_float(text) if text else None
+
+
+def read_assets(path):
+    """Read assets.csv"""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return {row["host"].strip(): criticality(row["criticality"]) for row in csv.DictReader(f)}
+
+
+def read_vulns(path, assets):
+    """Read vulnerabilities from a CSV file.
+    For missing data (cvss, epss, kev, vector), it is set to None.
+    For criticality: from the scan, else from assets.csv, else DEFAULT_CRITICALITY"""
+    vulns = {}
+    unknown_hosts = set() # hosts that their criticality is unknown
     # utf-8-sig: ignores the invisible marker Excel adds at the start of CSV files
     with open(path, newline="", encoding="utf-8-sig") as f:
-        # I used DictReader to make each row a dict keyed by the header.
-        for row in csv.DictReader(f, delimiter=","):
-            vulns.append({
-                "cve": row["cve"].strip(),
-                "cvss": to_float(row["cvss"]),
-                "epss": to_float(row["epss"]),
-                "kev": row["kev"].strip().lower() == "yes",
-                "asset": criticality(row["criticality"]),
-                "vector": row["vector"].strip()
-            })
-    return vulns
+        for raw in csv.DictReader(f, delimiter=","):
+            row = {key.strip().lower(): (value or "").strip() for key, value in raw.items() if key}
+            tenable = "plugin id" in row
+            host = row.get("host") or "unknown host"
+            for cve in CVE_PATTERN.findall(row.get("cve", "")):
+                cve = cve.upper()
+                if (host, cve) in vulns:
+                    continue
+                if row.get("criticality"):
+                    asset = criticality(row["criticality"])
+                elif host in assets:
+                    asset = assets[host]
+                else:
+                    asset = CRITICALITY[DEFAULT_CRITICALITY]
+                    unknown_hosts.add(host)
+                vulns[(host, cve)] = {
+                    "host": host,
+                    "cve": cve,
+                    "cvss": None if tenable else optional_float(row.get("cvss")),
+                    "epss": optional_float(row.get("epss")),
+                    "kev": row["kev"].lower() == "yes" if row.get("kev") else None,
+                    "vector": row.get("vector") or None,
+                    "asset": asset,
+                }
+    if unknown_hosts:
+        print(f"Warning: unknown criticality for {', '.join(sorted(unknown_hosts))}: "
+              f"{DEFAULT_CRITICALITY} used. Give it with --assets assets.csv")
+    print(f"Read: {len(vulns)} vulnerabilities on {len({h for h, _ in vulns})} host(s)")
+    return list(vulns.values())
 
 
 def rank(vulns, key):
@@ -248,10 +286,10 @@ def load_config():
     return {}
 
 
-def analyze(vulns_file, chains_file, output_dir):
+def analyze(vulns_file, chains_file, output_dir, assets):
     """Run every method on one vulnerability file, export the results to CSV and print them."""
     print(f"File: {vulns_file}")
-    vulns = read_vulns(vulns_file)
+    vulns = read_vulns(vulns_file, assets)
 
     # vulns. indexed by CVE ID.
     by_cve = {v["cve"]: v for v in vulns}
@@ -341,7 +379,8 @@ def cmd_run(args):
     # ChainSight file: --chains if given, otherwise chains.csv next to the vulnerability file
     chains_file = Path(args.chains) if args.chains else vulns_file.parent / CHAINS_NAME
     output_dir = Path(config.get("output", DEFAULT_OUTPUT))
-    analyze(vulns_file, chains_file, output_dir)
+    assets = read_assets(Path(args.assets)) if args.assets else {}
+    analyze(vulns_file, chains_file, output_dir, assets)
 
 
 def main():
@@ -357,6 +396,7 @@ def main():
     run = commands.add_parser("run", help="analyze a vulnerability CSV file")
     run.add_argument("file", nargs="?", help="CSV to analyze (default: most recent CSV of the input folder)")
     run.add_argument("--chains", help=f"ChainSight file (default: {CHAINS_NAME} next to the CSV)")
+    run.add_argument("--assets", help="criticality of each host (CSV columns: host, criticality)")
     run.set_defaults(action=cmd_run)
 
     args = parser.parse_args()
