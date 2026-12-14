@@ -14,13 +14,16 @@ import csv
 from pathlib import Path
 from math import prod
 from datetime import datetime
+import argparse
+import json
 
-# example file to implement the csv import and parsing.
-EXAMPLE = Path(__file__).parent / "examples" / "mock.csv"
-CHAINS_FILE = Path(__file__).parent / "examples" / "chains.csv"
+# settings saved by the config command
+CONFIG_FILE = Path(__file__).parent / "config.json"
+# default output folder
+DEFAULT_OUTPUT = Path(__file__).parent / "results"
+# name of the ChainSight file looked for next to the vulnerability file
+CHAINS_NAME = "chains.csv"
 BUDGETS = (1, 2, 3)
-
-OUTPUT_DIR = Path(__file__).parent / "results"
 
 # asset criticality labels used in the CSV, converted to M5 weights
 CRITICALITY = {"high": 3, "medium": 2, "low": 1}
@@ -238,53 +241,136 @@ def evaluation_rows(rankings, paths, budgets):
         rows.append([f"Gain {with_cs} - {without_cs} (points)"] + gains + [""])
     return rows
 
-VULNS = read_vulns(EXAMPLE)
+def load_config():
+    """Saved settings, or empty dict if config has never run."""
+    if CONFIG_FILE.exists():
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    return {}
 
-# vulns. indexed by CVE ID.
-BY_CVE = {v["cve"]: v for v in VULNS}
 
-# reference attack paths used for evaluation.
-CHAINS = read_paths(CHAINS_FILE)
+def analyze(vulns_file, chains_file, output_dir):
+    """Run every method on one vulnerability file, export the results to CSV and print them."""
+    print(f"File: {vulns_file}")
+    vulns = read_vulns(vulns_file)
 
-# for M6 roles are deduced from CVSS vectors only
-# for M8, it's completed with ChainSight
-ROLES_M6 = {v["cve"]: role(v) for v in VULNS}
-ROLES_M8 = chain_roles(ROLES_M6, CHAINS)
+    # vulns. indexed by CVE ID.
+    by_cve = {v["cve"]: v for v in vulns}
 
-# compute for ranking and for the export
-for v in VULNS:
-    v["category"] = category(v) # M4
-    v["m5"] = contextual_score(v) # M5
-    v["m6"] = risk_reduction(v, VULNS, ROLES_M6) # M6
-    v["m7"] = chain_score(v, BY_CVE, CHAINS) # M7
-    v["m8"] = risk_reduction(v, VULNS, ROLES_M8) # M8
+    # reference attack paths used for evaluation.
+    # without a ChainSight file: M7 = M5, M8 = M6 and nothing to evaluate
+    chains = read_paths(chains_file) if chains_file.exists() else []
+    if not chains:
+        print(f"Warning: no {CHAINS_NAME} found, so M7 = M5, M8 = M6 and no evaluation.")
 
-RANKINGS = {
-    "M1": rank(VULNS, lambda v: v["cvss"]),
-    "M2": rank(VULNS, lambda v: v["epss"]),
-    "M3": rank(VULNS, lambda v: v["kev"]),
-    "M4": rank(VULNS, lambda v: (v["category"], v["cvss"], v["epss"])),
-    "M5": rank(VULNS, lambda v: (v["m5"], v["cvss"], v["epss"])),
-    "M6": rank(VULNS, lambda v: (v["m6"], v["cvss"], v["epss"])),
-    "M7": rank(VULNS, lambda v: (v["m7"], v["cvss"], v["epss"])),
-    "M8": rank(VULNS, lambda v: (v["m8"], v["cvss"], v["epss"])),
-}
+    # for M6 roles are deduced from CVSS vectors only
+    # for M8, it's completed with ChainSight
+    roles_m6 = {v["cve"]: role(v) for v in vulns}
+    roles_m8 = chain_roles(roles_m6, chains)
 
-stamp = f"{EXAMPLE.stem}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
-write_csv(OUTPUT_DIR / f"results_{stamp}.csv", results_rows(VULNS, RANKINGS))
-write_csv(OUTPUT_DIR / f"evaluation_{stamp}.csv", evaluation_rows(RANKINGS, CHAINS, BUDGETS))
+    # compute for ranking and for the export
+    for v in vulns:
+        v["category"] = category(v) # M4
+        v["m5"] = contextual_score(v) # M5
+        v["m6"] = risk_reduction(v, vulns, roles_m6) # M6
+        v["m7"] = chain_score(v, by_cve, chains) # M7
+        v["m8"] = risk_reduction(v, vulns, roles_m8) # M8
 
-for method, ranking in RANKINGS.items():
-    print(method, ":", ranking)
+    rankings = {
+        "M1": rank(vulns, lambda v: v["cvss"]),
+        "M2": rank(vulns, lambda v: v["epss"]),
+        "M3": rank(vulns, lambda v: v["kev"]),
+        "M4": rank(vulns, lambda v: (v["category"], v["cvss"], v["epss"])),
+        "M5": rank(vulns, lambda v: (v["m5"], v["cvss"], v["epss"])),
+        "M6": rank(vulns, lambda v: (v["m6"], v["cvss"], v["epss"])),
+        "M7": rank(vulns, lambda v: (v["m7"], v["cvss"], v["epss"])),
+        "M8": rank(vulns, lambda v: (v["m8"], v["cvss"], v["epss"])),
+    }
 
-for method, ranking in RANKINGS.items():
-    rates = ", ".join(f"B{b}={interruption_rate(ranking, CHAINS, b):.1f}%" for b in BUDGETS)
-    print(f"{method}: {rates}, minimum fixes: {minimum_fixes(ranking, CHAINS)}")
+    stamp = f"{vulns_file.stem}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
+    write_csv(output_dir / f"results_{stamp}.csv", results_rows(vulns, rankings))
+    if chains:
+        write_csv(output_dir / f"evaluation_{stamp}.csv", evaluation_rows(rankings, chains, BUDGETS))
 
-# gain from ChainSight, method with ChainSight - the same method without it
-for with_cs, without_cs in (("M7", "M5"), ("M8", "M6")):
-    for b in BUDGETS:
-        gain = interruption_rate(RANKINGS[with_cs], CHAINS, b) - interruption_rate(RANKINGS[without_cs], CHAINS, b)
-        print(f"Gain {with_cs} - {without_cs}, B{b}: {gain:+.1f} points")
+    for method, ranking in rankings.items():
+        print(method, ":", ranking)
 
-# TODO : Export CSV / Compare results / command lines / get data if missing from csv / adapt to tenable / make very basic web ui / export docstrings and make readme
+    # evaluation needs attack paths: skipped without a ChainSight file
+    if not chains:
+        return
+
+    for method, ranking in rankings.items():
+        rates = ", ".join(f"B{b}={interruption_rate(ranking, chains, b):.1f}%" for b in BUDGETS)
+        print(f"{method}: {rates}, minimum fixes: {minimum_fixes(ranking, chains)}")
+
+    # gain from ChainSight, method with ChainSight - the same method without it
+    for with_cs, without_cs in (("M7", "M5"), ("M8", "M6")):
+        for b in BUDGETS:
+            gain = interruption_rate(rankings[with_cs], chains, b) - interruption_rate(rankings[without_cs], chains, b)
+            print(f"Gain {with_cs} - {without_cs}, B{b}: {gain:+.1f} points")
+
+
+def cmd_config(args):
+    """config command: save the input and output folders, then show the settings."""
+    config = load_config()
+    for key in ("input", "output"):
+        folder = getattr(args, key)
+        if folder:
+            # absolute path, so it still work when launched from another folder
+            config[key] = str(Path(folder).expanduser().resolve())
+    CONFIG_FILE.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    print(f"Input folder:  {config.get('input', '(not set)')}")
+    print(f"Output folder: {config.get('output', f'(not set: {DEFAULT_OUTPUT})')}")
+
+
+def cmd_run(args):
+    """run command: analyze the given file, or the most recent CSV in the input folder."""
+    config = load_config()
+    if args.file:
+        vulns_file = Path(args.file)
+    elif "input" in config:
+        # most recent CSV of the input folder, except the ChainSight file
+        candidates = [p for p in Path(config["input"]).glob("*.csv") if p.name != CHAINS_NAME]
+        if not candidates:
+            raise SystemExit(f"Error: no vulnerability CSV in {config['input']}")
+        vulns_file = max(candidates, key=lambda p: p.stat().st_mtime)
+    else:
+        raise SystemExit("Error: give a file, or set an input folder first: config --input FOLDER")
+    if not vulns_file.is_file():
+        raise SystemExit(f"Error: file not found: {vulns_file}")
+
+    # ChainSight file: --chains if given, otherwise chains.csv next to the vulnerability file
+    chains_file = Path(args.chains) if args.chains else vulns_file.parent / CHAINS_NAME
+    output_dir = Path(config.get("output", DEFAULT_OUTPUT))
+    analyze(vulns_file, chains_file, output_dir)
+
+
+def main():
+    """Read the command line and call the matching command."""
+    parser = argparse.ArgumentParser(description="ChainSight: compare 8 vulnerability prioritization methods.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    config = commands.add_parser("config", help="set the input and output folders")
+    config.add_argument("--input", help="folder where vulnerability CSV files are dropped")
+    config.add_argument("--output", help="folder where results are written")
+    config.set_defaults(action=cmd_config)
+
+    run = commands.add_parser("run", help="analyze a vulnerability CSV file")
+    run.add_argument("file", nargs="?", help="CSV to analyze (default: most recent CSV of the input folder)")
+    run.add_argument("--chains", help=f"ChainSight file (default: {CHAINS_NAME} next to the CSV)")
+    run.set_defaults(action=cmd_run)
+
+    args = parser.parse_args()
+    args.action(args)
+
+
+
+# run main() only when this file is launched directly, not when it is imported
+if __name__ == "__main__":
+    main()
+
+# TODO : adapt to tenable / export docstrings and make readme
+
+# limitations
+# The input CSV must already contain: cve, cvss, vector, epss, kev, criticality.
+# to code eventually : fetch missing CVSS (NVD), EPSS (FIRST) and KEV (CISA) data automatically.
+# to code eventually : web interface.
