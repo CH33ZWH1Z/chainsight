@@ -12,6 +12,7 @@ Methods:
 """
 import csv
 from pathlib import Path
+from math import prod
 
 # example file to implement the csv import and parsing.
 EXAMPLE = Path(__file__).parent / "examples" / "mock.csv"
@@ -60,6 +61,7 @@ def read_vulns(path):
                 "epss": to_float(row["epss"]),
                 "kev": row["kev"].strip().lower() == "yes",
                 "asset": criticality(row["criticality"]),
+                "vector": row["vector"].strip()
             })
     return vulns
 
@@ -144,6 +146,61 @@ def chain_score(v, by_cve, chains):
     return contextual_score(v) + LAMBDA * sum(contextual_score(by_cve[c]) for c in linked if c in by_cve)
 
 
+def role(v):
+    """M6: what the CVE does in the graph, read off its CVSS vector.
+
+    "entry":      remote, no auth (AV:N, PR:N) -> limited local access
+    "escalation": needs limited local access (AV:L, PR:L) -> admin
+    None:         everything else, or impact too low (C and I not High)
+    """
+    # "CVSS:3.1/AV:N/AC:L/..." -> {"AV": "N", "AC": "L", ...}; [1:] skips "CVSS:3.1"
+    metrics = dict(part.split(":") for part in v["vector"].split("/")[1:])
+    if metrics.get("C") != "H" or metrics.get("I") != "H":
+        return None
+    if metrics.get("AV") == "N" and metrics.get("PR") == "N":
+        return "entry"
+    if metrics.get("AV") == "L" and metrics.get("PR") == "L":
+        return "escalation"
+    return None
+
+
+def chain_roles(roles, chains):
+    """M8: fill in the M6 roles with ChainSight.
+
+    CVE with no role from CVSS = entry if it starts a chain, escalation otherwise.
+    """
+    completed = dict(roles)   #copy: M6 roles stay unchanged
+    for chain in chains:
+        for position, cve in enumerate(chain):
+            # only CVEs found in the scan, and only those M6 could not place
+            if cve in completed and completed[cve] is None:
+                completed[cve] = "entry" if position == 0 else "escalation"
+    return completed
+
+
+def at_least_one(probabilities):
+    """OR: chance at least one of the independent events happens."""
+    return 1 - prod(1 - p for p in probabilities)
+
+
+def goal_probability(vulns, roles, fixed=None):
+    """P(goal): odds the attacker gets admin.
+
+    Each CVE's exploit prob = its EPSS score; the fixed one = 0.
+    Ref: Noel, Jajodia, Wang, Singhal, "Measuring Security Risk of Networks
+    Using Attack Graphs".
+    """
+    p = {v["cve"]: 0.0 if v["cve"] == fixed else v["epss"] for v in vulns}
+    # OR: at least one entry gives limited local access
+    access = at_least_one(p[c] for c, r in roles.items() if r == "entry")
+    # AND: an escalation needs that access
+    return at_least_one(p[c] * access for c, r in roles.items() if r == "escalation")
+
+
+def risk_reduction(v, vulns, roles):
+    """M6 and M8: how much P(goal) drops when this CVE is fixed."""
+    return goal_probability(vulns, roles) - goal_probability(vulns, roles, fixed=v["cve"])
+
 VULNS = read_vulns(EXAMPLE)
 
 # vulns. indexed by CVE ID.
@@ -152,14 +209,20 @@ BY_CVE = {v["cve"]: v for v in VULNS}
 # reference attack paths used for evaluation.
 CHAINS = read_paths(CHAINS_FILE)
 
+# for M6 roles are deduced from CVSS vectors only
+# for M8, it's completed with ChainSight
+ROLES_M6 = {v["cve"]: role(v) for v in VULNS}
+ROLES_M8 = chain_roles(ROLES_M6, CHAINS)
+
 RANKINGS = {
     "M1": rank(VULNS, lambda v: v["cvss"]),
     "M2": rank(VULNS, lambda v: v["epss"]),
     "M3": rank(VULNS, lambda v: v["kev"]),
     "M4": rank(VULNS, lambda v: (category(v), v["cvss"], v["epss"])),
     "M5": rank(VULNS, lambda v: (contextual_score(v), v["cvss"], v["epss"])),
-    #M6 : later
+    "M6": rank(VULNS, lambda v: (risk_reduction(v, VULNS, ROLES_M6), v["cvss"], v["epss"])),
     "M7": rank(VULNS, lambda v: (chain_score(v, BY_CVE, CHAINS), v["cvss"], v["epss"])),
+    "M8": rank(VULNS, lambda v: (risk_reduction(v, VULNS, ROLES_M8), v["cvss"], v["epss"])),
 }
 
 for method, ranking in RANKINGS.items():
@@ -169,9 +232,10 @@ for method, ranking in RANKINGS.items():
     rates = ", ".join(f"B{b}={interruption_rate(ranking, CHAINS, b):.1f}%" for b in BUDGETS)
     print(f"{method}: {rates}, minimum fixes: {minimum_fixes(ranking, CHAINS)}")
 
-for b in BUDGETS:
-    gain = interruption_rate(RANKINGS["M7"], CHAINS, b) - interruption_rate(RANKINGS["M5"], CHAINS, b)
-    print(f"Gain M7 - M5, B{b}: {gain:+.1f} points")
-
-
-# TODO : M6,M7,M8 / Export CSV / Compare results / command lines / get data if missing from csv / adapt to tenable / make very basic web ui / export docstrings and make readme
+# gain from ChainSight, method with ChainSight - the same method without it
+for with_cs, without_cs in (("M7", "M5"), ("M8", "M6")):
+    for b in BUDGETS:
+        gain = interruption_rate(RANKINGS[with_cs], CHAINS, b) - interruption_rate(RANKINGS[without_cs], CHAINS, b)
+        print(f"Gain {with_cs} - {without_cs}, B{b}: {gain:+.1f} points")
+        
+# TODO : Export CSV / Compare results / command lines / get data if missing from csv / adapt to tenable / make very basic web ui / export docstrings and make readme
