@@ -255,12 +255,12 @@ def write_csv(path, rows):
 
 def results_rows(vulns, rankings):
     """One row per CVE: its data, each method, score and its rank in each method."""
-    header = ["cve", "cvss", "epss", "kev", "asset", "M4 category", "M5 score",
+    header = ["host", "cve", "cvss", "epss", "kev", "asset", "M4 category", "M5 score",
               "M6 risk reduction", "M7 score", "M8 risk reduction"]
     header += [f"{method} rank" for method in rankings]
     rows = [header]
     for v in vulns:
-        row = [v["cve"], v["cvss"], v["epss"], v["kev"], v["asset"],
+        row = [v["host"], v["cve"], v["cvss"], v["epss"], v["kev"], v["asset"],
                CATEGORIES[v["category"]], v["m5"], v["m6"], v["m7"], v["m8"]]
         row += [ranking.index(v["cve"]) + 1 for ranking in rankings.values()]
         rows.append(row)
@@ -286,10 +286,14 @@ def load_config():
     return {}
 
 
-def analyze(vulns_file, chains_file, output_dir, assets):
+def safe_name(text):
+    """Text usable in a file name"""
+    return re.sub(r"[^\w.-]", "_", text)
+
+
+def analyze(host, vulns, chains_file, output_dir, source_name):
     """Run every method on one vulnerability file, export the results to CSV and print them."""
-    print(f"File: {vulns_file}")
-    vulns = read_vulns(vulns_file, assets)
+    print(f"\n=== Host {host}: {len(vulns)} vulnerabilities ===")
 
     # vulns. indexed by CVE ID.
     by_cve = {v["cve"]: v for v in vulns}
@@ -324,7 +328,8 @@ def analyze(vulns_file, chains_file, output_dir, assets):
         "M8": rank(vulns, lambda v: (v["m8"], v["cvss"], v["epss"])),
     }
 
-    stamp = f"{vulns_file.stem}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
+    # file names: scan name + host + date and time, so each host and run keeps its own results
+    stamp = f"{source_name}_{safe_name(host)}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
     write_csv(output_dir / f"results_{stamp}.csv", results_rows(vulns, rankings))
     if chains:
         write_csv(output_dir / f"evaluation_{stamp}.csv", evaluation_rows(rankings, chains, BUDGETS))
@@ -380,8 +385,16 @@ def cmd_run(args):
     chains_file = Path(args.chains) if args.chains else vulns_file.parent / CHAINS_NAME
     output_dir = Path(config.get("output", DEFAULT_OUTPUT))
     assets = read_assets(Path(args.assets)) if args.assets else {}
-    analyze(vulns_file, chains_file, output_dir, assets)
 
+    print(f"File: {vulns_file}")
+    vulns = read_vulns(vulns_file, assets)
+
+    # one analysis per host: attack chains and rankings only make sense inside one machine
+    by_host = {}
+    for v in vulns:
+        by_host.setdefault(v["host"], []).append(v)
+    for host, host_vulns in by_host.items():
+        analyze(host, host_vulns, chains_file, output_dir, vulns_file.stem)
 
 def main():
     """Read the command line and call the matching command."""
