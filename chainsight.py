@@ -77,6 +77,8 @@ def read_vulns(path, assets):
     For criticality: from the scan, else from assets.csv, else DEFAULT_CRITICALITY"""
     vulns = {}
     unknown_hosts = set() # hosts that their criticality is unknown
+    # Tenable "Plugin Output" cells can exceed the csv module's default size limit
+    csv.field_size_limit(10**8)
     # utf-8-sig: ignores the invisible marker Excel adds at the start of CSV files
     with open(path, newline="", encoding="utf-8-sig") as f:
         for raw in csv.DictReader(f, delimiter=","):
@@ -197,8 +199,13 @@ def role(v):
     "escalation": needs limited local access (AV:L, PR:L) -> admin
     None:         everything else, or impact too low (C and I not High)
     """
-    # "CVSS:3.1/AV:N/AC:L/..." -> {"AV": "N", "AC": "L", ...}; [1:] skips "CVSS:3.1"
-    metrics = dict(part.split(":") for part in v["vector"].split("/")[1:])
+    # no vector (not found anywhere): no role in the graph
+    if not v["vector"]:
+        return None
+    # "CVSS:3.1/AV:N/AC:L/..." -> {"AV": "N", "AC": "L", ...}
+    # works with or without the "CVSS:3.x" prefix (CVSS v2 vectors have none)
+    metrics = dict(part.split(":", 1) for part in v["vector"].split("/") if ":" in part)
+    metrics.pop("CVSS", None)
     if metrics.get("C") != "H" or metrics.get("I") != "H":
         return None
     if metrics.get("AV") == "N" and metrics.get("PR") == "N":
