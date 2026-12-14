@@ -13,11 +13,14 @@ Methods:
 import csv
 from pathlib import Path
 from math import prod
+from datetime import datetime
 
 # example file to implement the csv import and parsing.
 EXAMPLE = Path(__file__).parent / "examples" / "mock.csv"
 CHAINS_FILE = Path(__file__).parent / "examples" / "chains.csv"
 BUDGETS = (1, 2, 3)
+
+OUTPUT_DIR = Path(__file__).parent / "results"
 
 # asset criticality labels used in the CSV, converted to M5 weights
 CRITICALITY = {"high": 3, "medium": 2, "low": 1}
@@ -201,6 +204,40 @@ def risk_reduction(v, vulns, roles):
     """M6 and M8: how much P(goal) drops when this CVE is fixed."""
     return goal_probability(vulns, roles) - goal_probability(vulns, roles, fixed=v["cve"])
 
+
+def write_csv(path, rows):
+    path.parent.mkdir(exist_ok=True)   # create the folder if needed
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        csv.writer(f).writerows(rows)
+    print(f"Created: {path}")
+
+
+def results_rows(vulns, rankings):
+    """One row per CVE: its data, each method, score and its rank in each method."""
+    header = ["cve", "cvss", "epss", "kev", "asset", "M4 category", "M5 score",
+              "M6 risk reduction", "M7 score", "M8 risk reduction"]
+    header += [f"{method} rank" for method in rankings]
+    rows = [header]
+    for v in vulns:
+        row = [v["cve"], v["cvss"], v["epss"], v["kev"], v["asset"],
+               CATEGORIES[v["category"]], v["m5"], v["m6"], v["m7"], v["m8"]]
+        row += [ranking.index(v["cve"]) + 1 for ranking in rankings.values()]
+        rows.append(row)
+    return rows
+
+
+def evaluation_rows(rankings, paths, budgets):
+    """One row per method for rates and minimum fixes, then the ChainSight gains."""
+    rows = [["method"] + [f"B{b} (%)" for b in budgets] + ["minimum fixes"]]
+    for method, ranking in rankings.items():
+        rates = [round(interruption_rate(ranking, paths, b), 1) for b in budgets]
+        rows.append([method] + rates + [minimum_fixes(ranking, paths)])
+    for with_cs, without_cs in (("M7", "M5"), ("M8", "M6")):
+        gains = [round(interruption_rate(rankings[with_cs], paths, b)
+                       - interruption_rate(rankings[without_cs], paths, b), 1) for b in budgets]
+        rows.append([f"Gain {with_cs} - {without_cs} (points)"] + gains + [""])
+    return rows
+
 VULNS = read_vulns(EXAMPLE)
 
 # vulns. indexed by CVE ID.
@@ -214,16 +251,28 @@ CHAINS = read_paths(CHAINS_FILE)
 ROLES_M6 = {v["cve"]: role(v) for v in VULNS}
 ROLES_M8 = chain_roles(ROLES_M6, CHAINS)
 
+# compute for ranking and for the export
+for v in VULNS:
+    v["category"] = category(v) # M4
+    v["m5"] = contextual_score(v) # M5
+    v["m6"] = risk_reduction(v, VULNS, ROLES_M6) # M6
+    v["m7"] = chain_score(v, BY_CVE, CHAINS) # M7
+    v["m8"] = risk_reduction(v, VULNS, ROLES_M8) # M8
+
 RANKINGS = {
     "M1": rank(VULNS, lambda v: v["cvss"]),
     "M2": rank(VULNS, lambda v: v["epss"]),
     "M3": rank(VULNS, lambda v: v["kev"]),
-    "M4": rank(VULNS, lambda v: (category(v), v["cvss"], v["epss"])),
-    "M5": rank(VULNS, lambda v: (contextual_score(v), v["cvss"], v["epss"])),
-    "M6": rank(VULNS, lambda v: (risk_reduction(v, VULNS, ROLES_M6), v["cvss"], v["epss"])),
-    "M7": rank(VULNS, lambda v: (chain_score(v, BY_CVE, CHAINS), v["cvss"], v["epss"])),
-    "M8": rank(VULNS, lambda v: (risk_reduction(v, VULNS, ROLES_M8), v["cvss"], v["epss"])),
+    "M4": rank(VULNS, lambda v: (v["category"], v["cvss"], v["epss"])),
+    "M5": rank(VULNS, lambda v: (v["m5"], v["cvss"], v["epss"])),
+    "M6": rank(VULNS, lambda v: (v["m6"], v["cvss"], v["epss"])),
+    "M7": rank(VULNS, lambda v: (v["m7"], v["cvss"], v["epss"])),
+    "M8": rank(VULNS, lambda v: (v["m8"], v["cvss"], v["epss"])),
 }
+
+stamp = f"{EXAMPLE.stem}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
+write_csv(OUTPUT_DIR / f"results_{stamp}.csv", results_rows(VULNS, RANKINGS))
+write_csv(OUTPUT_DIR / f"evaluation_{stamp}.csv", evaluation_rows(RANKINGS, CHAINS, BUDGETS))
 
 for method, ranking in RANKINGS.items():
     print(method, ":", ranking)
@@ -237,5 +286,5 @@ for with_cs, without_cs in (("M7", "M5"), ("M8", "M6")):
     for b in BUDGETS:
         gain = interruption_rate(RANKINGS[with_cs], CHAINS, b) - interruption_rate(RANKINGS[without_cs], CHAINS, b)
         print(f"Gain {with_cs} - {without_cs}, B{b}: {gain:+.1f} points")
-        
+
 # TODO : Export CSV / Compare results / command lines / get data if missing from csv / adapt to tenable / make very basic web ui / export docstrings and make readme
