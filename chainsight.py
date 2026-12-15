@@ -402,8 +402,10 @@ def analyze(host, vulns, chains_file, output_dir, source_name):
     # reference attack paths used for evaluation.
     # without a ChainSight file: M7 = M5, M8 = M6 and nothing to evaluate
     chains = read_paths(chains_file) if chains_file.exists() else []
+    # a chain only exists on this host if all its CVEs are present
+    chains = [chain for chain in chains if all(cve in by_cve for cve in chain)]
     if not chains:
-        print(f"Warning: no {CHAINS_NAME} found, so M7 = M5, M8 = M6 and no evaluation.")
+        print(f"Warning: no chain applies to this host, so M7 = M5, M8 = M6 and no evaluation.")
 
     # for M6 roles are deduced from CVSS vectors only
     # for M8, it's completed with ChainSight
@@ -524,10 +526,3 @@ def main():
 # run main() only when this file is launched directly, not when it is imported
 if __name__ == "__main__":
     main()
-
-# TODO : adapt to tenable / export docstrings and make readme
-
-# limitations
-# The input CSV must already contain: cve, cvss, vector, epss, kev, criticality.
-# to code eventually : fetch missing CVSS (NVD), EPSS (FIRST) and KEV (CISA) data automatically.
-# to code eventually : web interface.
