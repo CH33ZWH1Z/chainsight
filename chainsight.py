@@ -17,6 +17,8 @@ from datetime import datetime
 import argparse
 import json
 import re
+import time
+import urllib.request
 
 # settings saved by the config command
 CONFIG_FILE = Path(__file__).parent / "config.json"
@@ -45,6 +47,12 @@ CATEGORIES = {4: "Critical", 3: "High", 2: "Monitor", 1: "Defer"}
 
 # for M7, i set a weight for linked CVEs
 LAMBDA = 1
+# online sources for the data a scan does not contain
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+EPSS_URL = "https://api.first.org/data/v1/epss?limit=100&cve="
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId="
+# seconds between NVD requests: the NVD allows 5 requests per 30 seconds without an API key
+NVD_DELAY = 6
 
 
 def to_float(text):
@@ -110,6 +118,92 @@ def read_vulns(path, assets):
               f"{DEFAULT_CRITICALITY} used. Give it with --assets assets.csv")
     print(f"Read: {len(vulns)} vulnerabilities on {len({h for h, _ in vulns})} host(s)")
     return list(vulns.values())
+
+
+def fetch_json(url):
+    """Download a URL and decode its JSON content."""
+    request = urllib.request.Request(url, headers={"User-Agent": "ChainSight"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def fetch_kev():
+    """CVE IDs listed in KEV."""
+    return {v["cveID"] for v in fetch_json(KEV_URL)["vulnerabilities"]}
+
+
+def fetch_epss(cves):
+    """EPSS score of each CVE (100 CVE/request)."""
+    scores = {}
+    for i in range(0, len(cves), 100):
+        for item in fetch_json(EPSS_URL + ",".join(cves[i:i + 100]))["data"]:
+            scores[item["cve"]] = float(item["epss"])
+    return scores
+
+
+def fetch_cvss(cve):
+    """CVSS base score and vector of a CVE from the NVD
+    Returns (None, None) if the NVD has no CVSS for this CVE.
+    """
+    metrics = fetch_json(NVD_URL + cve)["vulnerabilities"][0]["cve"].get("metrics", {})
+    for version in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+        if metrics.get(version):
+            entry = sorted(metrics[version], key=lambda m: m["type"] != "Primary")[0]
+            return entry["cvssData"]["baseScore"], entry["cvssData"]["vectorString"]
+    return None, None
+
+
+def fill_missing(vulns):
+    """Fetch the data the scan does not contain: KEV, EPSS, CVSS and vector."""
+    def missing(key):
+        """CVE ID value for `key` is still unknown."""
+        return sorted({v["cve"] for v in vulns if v[key] is None})
+
+    try:
+        if missing("kev"):
+            print("Fetching KEV...")
+            kev = fetch_kev()
+            for v in vulns:
+                if v["kev"] is None:
+                    v["kev"] = v["cve"] in kev
+        if missing("epss"):
+            print("Fetching EPSS...")
+            epss = fetch_epss(missing("epss"))
+            for v in vulns:
+                if v["epss"] is None:
+                    v["epss"] = epss.get(v["cve"])
+    except OSError as error:
+        raise SystemExit(f"Error: cannot reach CISA or FIRST ({error}). Check the Internet connection.")
+
+    # the NVD answers one CVE at a time, with a pause between requests
+    todo = sorted(set(missing("cvss")) | set(missing("vector")))
+    if todo:
+        print(f"Fetching CVSS: {len(todo)} CVEs, about {len(todo) * NVD_DELAY // 60 + 1} min...")
+    nvd = {}
+    for n, cve in enumerate(todo, 1):
+        if n > 1:
+            time.sleep(NVD_DELAY)
+        try:
+            nvd[cve] = fetch_cvss(cve)
+        except (OSError, ValueError, KeyError, IndexError):
+            nvd[cve] = (None, None)   # not found or NVD unreachable: default below
+        print(f"  {n}/{len(todo)} {cve}")
+    for v in vulns:
+        score, vector = nvd.get(v["cve"], (None, None))
+        if v["cvss"] is None:
+            v["cvss"] = score
+        if v["vector"] is None:
+            v["vector"] = vector
+
+    # scores still unknown: 0, so the CVE goes to the bottom of the rankings
+    incomplete = sorted({v["cve"] for v in vulns if v["cvss"] is None or v["epss"] is None})
+    for v in vulns:
+        if v["cvss"] is None:
+            v["cvss"] = 0.0
+        if v["epss"] is None:
+            v["epss"] = 0.0
+    if incomplete:
+        print(f"Warning: CVSS or EPSS not found for {len(incomplete)} CVE(s), set to 0: {', '.join(incomplete)}")
 
 
 def rank(vulns, key):
@@ -395,6 +489,9 @@ def cmd_run(args):
 
     print(f"File: {vulns_file}")
     vulns = read_vulns(vulns_file, assets)
+
+    # complete what the scan does not contain.
+    fill_missing(vulns)
 
     # one analysis per host: attack chains and rankings only make sense inside one machine
     by_host = {}
